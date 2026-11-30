@@ -3,6 +3,8 @@ DERIVED := build/DerivedData
 APP_NAME := Prog Radio Mini
 APP := $(DERIVED)/Build/Products/$(CONFIG)/$(APP_NAME).app
 INSTALL_DIR := $(HOME)/Applications
+# The saved version, or the git tag's when it differs, e.g. 1.3.2-dirty for a build with local changes.
+VERSION = $(shell scripts/version.sh)
 
 .PHONY: project build test install run log release cask clean
 
@@ -11,7 +13,8 @@ project:
 
 build: project
 	xcodebuild -project ProgRadio.xcodeproj -scheme ProgRadio -configuration $(CONFIG) \
-		-derivedDataPath $(DERIVED) -destination "platform=macOS,arch=arm64" -quiet build
+		-derivedDataPath $(DERIVED) -destination "platform=macOS,arch=arm64" \
+		MARKETING_VERSION="$(VERSION)" -quiet build
 
 test: project
 	xcodebuild -project ProgRadio.xcodeproj -scheme ProgRadio -derivedDataPath $(DERIVED) -destination "platform=macOS,arch=arm64" -quiet test
