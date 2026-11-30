@@ -60,6 +60,8 @@ final class RadioPlayer {
     @ObservationIgnored private var itemObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private var heardTrack: Track?
+    /// What the widgets were last told is playing; `.none` until the first update.
+    @ObservationIgnored private var publishedListening: Channel??
     @ObservationIgnored private var networkUp = true
     @ObservationIgnored private var detailsInFlight: [Channel: DetailsLookup] = [:]
     /// What the stored details were looked up with, so a late album gets its own lookup.
@@ -97,6 +99,7 @@ final class RadioPlayer {
         player.automaticallyWaitsToMinimizeStalling = true
         observePlayer()
         observeSystem()
+        publishListening()
     }
 
     // MARK: Commands
@@ -360,10 +363,14 @@ final class RadioPlayer {
             // The length can arrive a poll after the track; Control Center's progress needs to hear about it.
             let timingChanged = previous?.startedAt != info.startedAt || previous?.duration != info.duration
             nowPlaying[channel] = info
-            if info.artworkURL != artworkURLs[channel] { await loadArtwork(channel, url: info.artworkURL) }
+            // Artwork only shows for the channel being played; it loads on the first poll after play.
+            if isActive, channel == self.channel, info.artworkURL != artworkURLs[channel] {
+                await loadArtwork(channel, url: info.artworkURL)
+            }
             if channel == self.channel { loadDetails(channel) }
             if channel == self.channel, trackChanged || timingChanged { changed() }
-            if trackChanged { WidgetCenter.shared.reloadAllTimelines() }
+            // Stopped, the widgets show only the channels, so there's nothing new for them.
+            if trackChanged, isActive { WidgetCenter.shared.reloadAllTimelines() }
             noteHeard(info.track, on: channel)
         } catch {
             log.error("now playing \(channel.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -395,7 +402,8 @@ final class RadioPlayer {
     /// The album often arrives a poll after the track, and the year can only be found with it, so that
     /// gets a second lookup.
     private func loadDetails(_ channel: Channel) {
-        guard let info = nowPlaying[channel], let track = info.track, !track.artist.isEmpty, !track.isStationBreak else { return }
+        // Nothing shows them while stopped; playing polls straight away and looks them up then.
+        guard isActive, let info = nowPlaying[channel], let track = info.track, !track.artist.isEmpty, !track.isStationBreak else { return }
         let lookup = DetailsLookup(track: track, album: info.album)
         guard detailsLookedUp[channel] != lookup, detailsInFlight[channel] != lookup else { return }
         detailsInFlight[channel] = lookup
@@ -422,5 +430,20 @@ final class RadioPlayer {
         }
     }
 
-    private func changed() { onChange?() }
+    private func changed() {
+        publishListening()
+        onChange?()
+    }
+
+    /// Tells the widgets which channel is playing, if any, and reloads them when that changes:
+    /// they show songs while something plays and only the channel list, fetching nothing, while stopped.
+    func publishListening(quitting: Bool = false) {
+        let listening = isActive && !quitting ? channel : nil
+        guard publishedListening != .some(listening) else { return }
+        publishedListening = listening
+        // At launch the widgets usually already know nothing plays.
+        guard Listening.channel != listening else { return }
+        Listening.set(listening)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
 }

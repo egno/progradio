@@ -29,6 +29,8 @@ struct TrackText: View {
                 if !track.artist.isEmpty {
                     Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
+            } else if snapshot.isIdle {
+                Text("Click to listen").font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(snapshot.nowPlaying?.isOnline == false ? "Offline" : "Unavailable")
                     .font(.caption).foregroundStyle(.secondary)
@@ -99,13 +101,23 @@ struct ChannelWidgetView: View {
                 HStack {
                     PlayLink(channel: snapshot.channel)
                     Spacer()
-                    Text(entry.date, style: .time).font(.caption2).foregroundStyle(.tertiary)
+                    if !snapshot.isIdle {
+                        Text(entry.date, style: .time).font(.caption2).foregroundStyle(.tertiary)
+                    }
                 }
             }
         }
     }
 
-    private var large: some View {
+    @ViewBuilder private var large: some View {
+        if snapshot.isIdle {
+            medium
+        } else {
+            largeWithHistory
+        }
+    }
+
+    private var largeWithHistory: some View {
         VStack(alignment: .leading, spacing: 10) {
             medium.frame(height: 130)
             Divider()

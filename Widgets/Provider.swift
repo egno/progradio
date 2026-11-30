@@ -5,6 +5,8 @@ struct ChannelSnapshot: Sendable {
     let channel: Channel
     let nowPlaying: NowPlaying?
     let artwork: Data?
+    /// Nothing is playing, so nothing was fetched: the widget shows just the channel.
+    var isIdle = false
 
     var image: NSImage? { artwork.flatMap(NSImage.init(data:)) }
 
@@ -18,6 +20,10 @@ struct ChannelSnapshot: Sendable {
             artwork: nil)
     }
 
+    static func idle(_ channel: Channel) -> ChannelSnapshot {
+        ChannelSnapshot(channel: channel, nowPlaying: nil, artwork: nil, isIdle: true)
+    }
+
     static func load(_ channel: Channel, service: any NowPlayingService) async -> ChannelSnapshot {
         let info = try? await service.nowPlaying(channel)
         var artwork: Data?
@@ -29,8 +35,14 @@ struct ChannelSnapshot: Sendable {
 }
 
 /// Widgets can't follow the stream live; WidgetKit budgets refreshes, and the app reloads
-/// timelines on every track change while it runs.
+/// timelines on every track change while it plays.
 private let refreshInterval: TimeInterval = 5 * 60
+
+/// While something plays, refresh every few minutes; while stopped, never: the app reloads the widgets
+/// when playback starts.
+func refreshPolicy(listening: Bool) -> TimelineReloadPolicy {
+    listening ? .after(.now.addingTimeInterval(refreshInterval)) : .never
+}
 
 struct ChannelEntry: TimelineEntry {
     let date: Date
@@ -45,13 +57,17 @@ struct ChannelProvider: AppIntentTimelineProvider {
     }
 
     func snapshot(for configuration: SelectChannelIntent, in context: Context) async -> ChannelEntry {
-        if context.isPreview { return ChannelEntry(date: .now, snapshot: .placeholder(configuration.channel.channel)) }
-        return ChannelEntry(date: .now, snapshot: await .load(configuration.channel.channel, service: service))
+        let channel = configuration.channel.channel
+        if context.isPreview { return ChannelEntry(date: .now, snapshot: .placeholder(channel)) }
+        guard Listening.channel != nil else { return ChannelEntry(date: .now, snapshot: .idle(channel)) }
+        return ChannelEntry(date: .now, snapshot: await .load(channel, service: service))
     }
 
     func timeline(for configuration: SelectChannelIntent, in context: Context) async -> Timeline<ChannelEntry> {
-        let entry = ChannelEntry(date: .now, snapshot: await .load(configuration.channel.channel, service: service))
-        return Timeline(entries: [entry], policy: .after(.now.addingTimeInterval(refreshInterval)))
+        let channel = configuration.channel.channel
+        let listening = Listening.channel != nil
+        let snapshot = listening ? await ChannelSnapshot.load(channel, service: service) : .idle(channel)
+        return Timeline(entries: [ChannelEntry(date: .now, snapshot: snapshot)], policy: refreshPolicy(listening: listening))
     }
 }
 
@@ -74,11 +90,15 @@ struct AllChannelsProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<AllChannelsEntry>) -> Void) {
         Task {
-            completion(Timeline(entries: [await load()], policy: .after(.now.addingTimeInterval(refreshInterval))))
+            let listening = Listening.channel != nil
+            completion(Timeline(entries: [await load()], policy: refreshPolicy(listening: listening)))
         }
     }
 
     private func load() async -> AllChannelsEntry {
+        guard Listening.channel != nil else {
+            return AllChannelsEntry(date: .now, snapshots: Channel.allCases.map(ChannelSnapshot.idle))
+        }
         var snapshots: [ChannelSnapshot] = []
         for channel in Channel.allCases {
             snapshots.append(await .load(channel, service: service))

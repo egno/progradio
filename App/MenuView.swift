@@ -1,15 +1,16 @@
 import AVKit
-import ServiceManagement
 import SwiftUI
 
 struct MenuView: View {
     @Bindable var player: RadioPlayer
     let notifier: TrackNotifier
     let votes: SongVotes
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    let appMenu: AppMenu
     @State private var volumeBeforeMute: Float = 0.8
     @AppStorage("showRecentTracks") private var showRecentTracks = false
     @AppStorage(Channel.colorsKey) private var channelColors = true
+    /// SwiftUI keeps this view alive while the popover is closed, so timers and polling key off this instead.
+    @State private var isOpen = false
 
     private var error: String? {
         player.lastError ?? player.current?.track.flatMap(votes.error(for:))
@@ -17,11 +18,16 @@ struct MenuView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            NowPlayingCard(player: player) { settingsMenu }
-                // The text column's spacer would otherwise take whatever height the window offers.
-                .fixedSize(horizontal: false, vertical: true)
-            trackRow
-            controls
+            if player.isActive {
+                NowPlayingCard(player: player) { settingsMenu }
+                    // The text column's spacer would otherwise take whatever height the window offers.
+                    .fixedSize(horizontal: false, vertical: true)
+                trackRow
+                controls
+            } else {
+                // Stopped, the song, progress, volume and history have nothing to say; the channels start playback.
+                idleHeader
+            }
             if let error {
                 Banner(text: error)
             }
@@ -30,9 +36,9 @@ struct MenuView: View {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
                 }
             }
-            Divider()
+            if player.isActive { Divider() }
             channels
-            if let history = player.current?.history, !history.isEmpty {
+            if player.isActive, let history = player.current?.history, !history.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {
                     SectionToggle(title: "Recently played", detail: "on \(player.channel.shortName)", isExpanded: $showRecentTracks)
@@ -47,12 +53,32 @@ struct MenuView: View {
         .background(alignment: .top) { AmbientArtwork(image: player.currentArtwork) }
         .tint(player.channel.accent(channelColors))
         .animation(.snappy(duration: 0.25), value: player.channel)
-        .task {
-            // Every channel's track is only fetched while the menu is open.
+        .animation(.snappy(duration: 0.25), value: player.isActive)
+        .background(WindowVisibility(isVisible: $isOpen))
+        .environment(\.menuIsOpen, isOpen)
+        .task(id: isOpen) {
+            // Every channel's track is only fetched while the menu is open, starting the moment it opens.
+            guard isOpen else { return }
             while !Task.isCancelled {
                 await player.refreshAll()
                 try? await Task.sleep(for: player.nextPollDelay)
             }
+        }
+    }
+
+    private var idleHeader: some View {
+        HStack(alignment: .firstTextBaseline) {
+            SiteLink(title: "Prog Radio", symbol: "dot.radiowaves.left.and.right")
+            Spacer(minLength: 4)
+            settingsMenu
+        }
+        .padding(.horizontal, 6)
+        // Space still plays the selected channel, as the hidden play button's shortcut did.
+        .background {
+            Button("Play") { player.play() }
+                .keyboardShortcut(.space, modifiers: [])
+                .opacity(0)
+                .accessibilityHidden(true)
         }
     }
 
@@ -128,44 +154,24 @@ struct MenuView: View {
         }
     }
 
-    /// "Version 1.3.1", from the bundle.
-    private static let versionTitle: String = {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return version.map { "Version \($0)" } ?? "Releases"
-    }()
-
-    /// Set-once options and links, kept out of the way in a gear menu.
+    /// Set-once options and links, kept out of the way in a gear menu: the right-click menu, minus playback.
     private var settingsMenu: some View {
-        Menu {
-            Toggle("Launch at login", isOn: Binding(
-                get: { launchAtLogin },
-                set: { enabled in
-                    if enabled {
-                        try? SMAppService.mainApp.register()
-                    } else {
-                        try? SMAppService.mainApp.unregister()
-                    }
-                    launchAtLogin = SMAppService.mainApp.status == .enabled
-                }))
-            Toggle("Notify new tracks", isOn: Binding(
-                get: { notifier.isEnabled },
-                set: { enabled in Task { await notifier.setEnabled(enabled) } }))
-            Toggle("Channel colors", isOn: $channelColors)
-            Divider()
-            Button("Send Feedback…") { NSWorkspace.shared.open(URL(string: "https://github.com/egno/progradio/issues")!) }
-            Button(Self.versionTitle) { NSWorkspace.shared.open(URL(string: "https://github.com/egno/progradio/releases")!) }
-                .help("See the release notes")
-            Divider()
-            Button("Quit Prog Radio Mini") { NSApp.terminate(nil) }
-                .keyboardShortcut("q")
+        Button {
+            appMenu.popUpAtMouse()
         } label: {
             Image(systemName: "gearshape")
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .help("Settings")
+        // ⌘Q while the popover is open, as the SwiftUI menu used to provide.
+        .background {
+            Button("Quit Prog Radio Mini") { NSApp.terminate(nil) }
+                .keyboardShortcut("q")
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -241,9 +247,10 @@ private struct PlayButton: View {
 /// read-only, and the station's clock leads what's heard by the stream's few seconds of buffer.
 private struct TrackProgress: View {
     let nowPlaying: NowPlaying
+    @Environment(\.menuIsOpen) private var menuIsOpen
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        TimelineView(.animation(minimumInterval: 1, paused: !menuIsOpen)) { context in
             if let elapsed = nowPlaying.elapsed(at: context.date), let duration = nowPlaying.duration {
                 HStack(spacing: 6) {
                     Text(Self.format(elapsed))
@@ -265,6 +272,61 @@ private struct TrackProgress: View {
     private static func format(_ seconds: TimeInterval) -> String {
         Duration.seconds(seconds.rounded(.down))
             .formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+}
+
+extension EnvironmentValues {
+    /// Whether the popover is on screen; timers and animations in it pause while it's closed.
+    @Entry var menuIsOpen = true
+}
+
+/// Reports whether the popover's window is on screen. The menu bar extra's window is kept around (and its views
+/// alive) while closed, so `onAppear`/`onDisappear` and `.task` lifetimes can't tell.
+private struct WindowVisibility: NSViewRepresentable {
+    @Binding var isVisible: Bool
+
+    func makeNSView(context: Context) -> Tracker {
+        let view = Tracker()
+        view.onChange = { isVisible = $0 }
+        return view
+    }
+
+    func updateNSView(_ view: Tracker, context: Context) {
+        view.onChange = { isVisible = $0 }
+    }
+
+    final class Tracker: NSView {
+        var onChange: ((Bool) -> Void)?
+        private var observers: [NSObjectProtocol] = []
+        private var reported: Bool?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            if let window {
+                // At launch the hidden window can briefly claim to be visible; an open popover is also the key window.
+                for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification,
+                             NSWindow.didResignKeyNotification] {
+                    observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.report() }
+                    })
+                }
+            }
+            report()
+        }
+
+        private func report() {
+            guard let window else { return update(false) }
+            update(window.isKeyWindow && window.occlusionState.contains(.visible))
+        }
+
+        private func update(_ visible: Bool) {
+            guard visible != reported else { return }
+            reported = visible
+            // Not during the view update that moved this view into its window.
+            DispatchQueue.main.async { [onChange] in onChange?(visible) }
+        }
     }
 }
 
@@ -316,11 +378,21 @@ private struct AmbientArtwork: View {
 /// The station name in the now-playing card, linking to progradio.com.
 private struct StationLink: View {
     let channel: Channel
+
+    var body: some View {
+        SiteLink(title: channel.name, symbol: channel.symbol)
+    }
+}
+
+/// A caption-sized link to progradio.com.
+private struct SiteLink: View {
+    let title: String
+    let symbol: String
     @State private var hovering = false
 
     var body: some View {
         Link(destination: URL(string: "https://www.progradio.com")!) {
-            Label(channel.name.uppercased(), systemImage: channel.symbol)
+            Label(title.uppercased(), systemImage: symbol)
                 .underline(hovering)
                 .lineLimit(1)
         }
@@ -486,12 +558,14 @@ private struct ChannelRow: View {
     let action: () -> Void
     @State private var hovering = false
     @AppStorage(Channel.colorsKey) private var channelColors = true
+    @Environment(\.menuIsOpen) private var menuIsOpen
 
     private var accent: Color { channel.accent(channelColors) }
 
     /// The selected channel's song is already in the card, so its row says what the player is doing instead.
     private var subtitle: String? {
-        if isSelected { return isPlaying ? "Now playing" : "Selected" }
+        // While stopped there's no card, so the selected channel shows its song too.
+        if isPlaying { return "Now playing" }
         return nowPlaying?.track?.displayName
     }
 
@@ -521,7 +595,7 @@ private struct ChannelRow: View {
                 if isPlaying {
                     Image(systemName: "waveform")
                         .foregroundStyle(accent)
-                        .symbolEffect(.variableColor.iterative, options: .repeating)
+                        .symbolEffect(.variableColor.iterative, options: .repeating, isActive: menuIsOpen)
                         .help("Playing")
                 }
             }
@@ -532,7 +606,7 @@ private struct ChannelRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(isSelected ? "" : "Listen to \(channel.name)")
+        .help(isPlaying ? "" : "Listen to \(channel.name)")
     }
 }
 

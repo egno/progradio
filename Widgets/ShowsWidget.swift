@@ -18,6 +18,8 @@ struct ShowsEntry: TimelineEntry {
     let date: Date
     /// nil when the schedule couldn't be loaded.
     let shows: [Show]?
+    /// Nothing is playing, so the schedule wasn't fetched.
+    var isIdle = false
 }
 
 struct ShowsProvider: TimelineProvider {
@@ -31,10 +33,15 @@ struct ShowsProvider: TimelineProvider {
 
     func getSnapshot(in context: Context, completion: @escaping @Sendable (ShowsEntry) -> Void) {
         if context.isPreview { return completion(placeholder(in: context)) }
+        guard Listening.channel != nil else { return completion(ShowsEntry(date: .now, shows: nil, isIdle: true)) }
         Task { completion(ShowsEntry(date: .now, shows: try? await service.shows())) }
     }
 
     func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<ShowsEntry>) -> Void) {
+        // Stopped, it shows only the site links and fetches nothing until the app reloads it on play.
+        guard Listening.channel != nil else {
+            return completion(Timeline(entries: [ShowsEntry(date: .now, shows: nil, isIdle: true)], policy: .never))
+        }
         Task {
             let shows = try? await service.shows()
             let now = Date.now
@@ -73,6 +80,25 @@ struct ShowsView: View {
     }
 
     var body: some View {
+        if entry.isIdle { idle } else { schedule }
+    }
+
+    /// Just the links, while nothing plays.
+    private var idle: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Link(destination: AppLink.site(.schedule).url) {
+                Label("Prog Radio", systemImage: "calendar")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            SiteLinks(columns: family == .systemSmall ? 2 : 4)
+            Spacer(minLength: 0)
+        }
+        .widgetURL(AppLink.site(.schedule).url)
+    }
+
+    private var schedule: some View {
         VStack(alignment: .leading, spacing: family == .systemLarge ? 10 : 6) {
             Link(destination: AppLink.site(.schedule).url) {
                 Label("Upcoming shows", systemImage: "calendar")
@@ -144,18 +170,30 @@ private struct ShowRow: View {
 
 /// Request a song, song history, chat and supporting the station, on progradio.com.
 struct SiteLinks: View {
+    /// Four in a row; two rows of two in a small widget.
+    var columns = 4
+
+    private static let pages: [SitePage] = [.request, .history, .chat, .support]
+
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach([SitePage.request, .history, .chat, .support], id: \.self) { page in
-                Link(destination: AppLink.site(page).url) {
-                    VStack(spacing: 2) {
-                        Image(systemName: page.symbol).font(.caption)
-                        Text(page.title).font(.caption2)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .foregroundStyle(page == .support ? AnyShapeStyle(.pink) : AnyShapeStyle(.secondary))
+        let rows = stride(from: 0, to: Self.pages.count, by: columns).map { Array(Self.pages[$0..<min($0 + columns, Self.pages.count)]) }
+        VStack(spacing: 10) {
+            ForEach(rows, id: \.self) { row in
+                HStack(spacing: 0) {
+                    ForEach(row, id: \.self, content: link)
                 }
             }
+        }
+    }
+
+    private func link(_ page: SitePage) -> some View {
+        Link(destination: AppLink.site(page).url) {
+            VStack(spacing: 2) {
+                Image(systemName: page.symbol).font(.caption)
+                Text(page.title).font(.caption2)
+            }
+            .frame(maxWidth: .infinity)
+            .foregroundStyle(page == .support ? AnyShapeStyle(.pink) : AnyShapeStyle(.secondary))
         }
     }
 }
