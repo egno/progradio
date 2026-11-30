@@ -40,50 +40,78 @@ struct MusicBrainzLookup: Sendable {
 
     /// The artist, the album's year and the artist's country, as far as MusicBrainz knows them.
     func details(for track: Track, album: String?) async -> TrackDetails? {
+        await lookup(for: track, album: album)?.details
+    }
+
+    /// `details`, plus whether every request got an answer. MusicBrainz is often too busy to reply, so an
+    /// incomplete lookup is worth repeating later; a complete one that found nothing is not.
+    func lookup(for track: Track, album: String?) async -> (details: TrackDetails, complete: Bool)? {
         guard !track.artist.isEmpty, !track.isStationBreak else { return nil }
         var details = TrackDetails(track: track)
-        if let album, !album.isEmpty,
-           let group = await search("release-group",
-                                    query: "artist:\(Self.phrase(track.artist)) AND releasegroup:\(Self.phrase(album))",
-                                    decode: Self.bestReleaseGroup) {
-            details.year = group.year
-            details.artistMBID = group.artistMBID
+        var complete = true
+        if let album, !album.isEmpty {
+            do {
+                if let group = try await search("release-group",
+                                                query: "artist:\(Self.phrase(track.artist)) AND releasegroup:\(Self.phrase(album))",
+                                                decode: Self.bestReleaseGroup) {
+                    details.year = group.year
+                    details.artistMBID = group.artistMBID
+                }
+            } catch { complete = false }
         }
         if details.artistMBID == nil {
-            details.artistMBID = await artistMBID(for: track)
+            do { details.artistMBID = try await resolveArtistMBID(for: track) } catch { complete = false }
         }
         if let id = details.artistMBID {
-            details.countryCode = await get("artist/\(id)", decode: Self.artistCountry)
+            do { details.countryCode = try await get("artist/\(id)", decode: Self.artistCountry) } catch { complete = false }
         }
-        return details
+        return (details, complete)
     }
 
     /// Searches for the recording first, which tells apart artists that share a name
     /// (there are several "Yes"), then falls back to the best artist match.
     func artistMBID(for track: Track) async -> String? {
         guard !track.artist.isEmpty, !track.isStationBreak else { return nil }
+        return (try? await resolveArtistMBID(for: track)) ?? nil
+    }
+
+    private func resolveArtistMBID(for track: Track) async throws -> String? {
         let artist = Self.phrase(track.artist)
-        if let id = await search("recording", query: "artist:\(artist) AND recording:\(Self.phrase(track.title))",
-                                 decode: Self.recordingArtist) {
+        if let id = try await search("recording", query: "artist:\(artist) AND recording:\(Self.phrase(track.title))",
+                                     decode: Self.recordingArtist) {
             return id
         }
-        return await search("artist", query: "artist:\(artist)", decode: Self.bestArtist)
+        return try await search("artist", query: "artist:\(artist)", decode: Self.bestArtist)
     }
 
     // MARK: Requests
 
-    private func search<T>(_ entity: String, query: String, decode: (Data) throws -> T?) async -> T? {
-        await get(entity + "/", query: [URLQueryItem(name: "limit", value: "5"), URLQueryItem(name: "query", value: query)],
-                  decode: decode)
+    /// MusicBrainz turns away a good share of requests with "503 busy"; a second or third try usually gets through.
+    static let attempts = 3
+
+    private func search<T>(_ entity: String, query: String, decode: (Data) throws -> T?) async throws -> T? {
+        try await get(entity + "/", query: [URLQueryItem(name: "limit", value: "5"), URLQueryItem(name: "query", value: query)],
+                      decode: decode)
     }
 
-    private func get<T>(_ path: String, query: [URLQueryItem] = [], decode: (Data) throws -> T?) async -> T? {
+    /// Nil when MusicBrainz answered without a match; throws when it didn't answer.
+    private func get<T>(_ path: String, query: [URLQueryItem] = [], decode: (Data) throws -> T?) async throws -> T? {
         var components = URLComponents(string: "https://musicbrainz.org/ws/2/" + path)!
         components.queryItems = [URLQueryItem(name: "fmt", value: "json")] + query
         guard let url = components.url else { return nil }
-        await throttle?.wait()
-        guard let data = try? await http.get(url) else { return nil }
-        return try? decode(data)
+        var failure: any Error = URLError(.unknown)
+        for _ in 0..<Self.attempts {
+            await throttle?.wait()
+            let data: Data
+            do {
+                data = try await http.get(url)
+            } catch {
+                failure = error
+                continue
+            }
+            return try? decode(data)
+        }
+        throw failure
     }
 
     /// A Lucene phrase, so words like AND or a stray colon in a title stay literal.

@@ -51,6 +51,39 @@ final class RabbitHoleTests: XCTestCase {
         XCTAssertEqual(details, TrackDetails(track: track, artistMBID: "faun", year: nil, countryCode: "DE"))
     }
 
+    func testRetriesWhenMusicBrainzIsBusy() async {
+        let http = RoutedHTTP([
+            "/ws/2/release-group/": #"{"release-groups":[{"score":100,"first-release-date":"1972-10-23","artist-credit":[{"artist":{"id":"moodies"}}]}]}"#,
+            "/ws/2/artist/moodies": #"{"id":"moodies","country":"GB"}"#,
+        ], failFirst: 2)
+        let track = Track(artist: "The Moody Blues", title: "You and Me")
+        let found = await MusicBrainzLookup(http: http, throttle: nil).lookup(for: track, album: "Seventh Sojourn")
+        XCTAssertEqual(found?.details, TrackDetails(track: track, artistMBID: "moodies", year: "1972", countryCode: "GB"))
+        XCTAssertEqual(found?.complete, true)
+        XCTAssertEqual(http.requested.count, 4)
+    }
+
+    func testReportsAnUnansweredLookupAsIncomplete() async {
+        let http = RoutedHTTP([:])
+        let track = Track(artist: "The Moody Blues", title: "You and Me")
+        let found = await MusicBrainzLookup(http: http, throttle: nil).lookup(for: track, album: "Seventh Sojourn")
+        XCTAssertEqual(found?.details, TrackDetails(track: track))
+        XCTAssertEqual(found?.complete, false)
+    }
+
+    func testANoMatchAnswerIsComplete() async {
+        let http = RoutedHTTP([
+            "/ws/2/release-group/": #"{"release-groups":[]}"#,
+            "/ws/2/recording/": #"{"recordings":[]}"#,
+            "/ws/2/artist/": #"{"artists":[]}"#,
+        ])
+        let track = Track(artist: "Yesterdays", title: "Arlequin ébred")
+        let found = await MusicBrainzLookup(http: http, throttle: nil).lookup(for: track, album: "Arlequin")
+        XCTAssertEqual(found?.details, TrackDetails(track: track))
+        XCTAssertEqual(found?.complete, true)
+        XCTAssertEqual(http.requested.count, 3)
+    }
+
     func testThrottleSpacesRequests() async {
         let throttle = MusicBrainzThrottle()
         let start = ContinuousClock.now
@@ -75,9 +108,18 @@ final class RabbitHoleTests: XCTestCase {
 private final class RoutedHTTP: HTTPClient, @unchecked Sendable {
     let bodies: [String: String]
     private(set) var requested: [URL] = []
-    init(_ bodies: [String: String]) { self.bodies = bodies }
+    /// How many requests to turn away first, the way a busy MusicBrainz does.
+    private var failuresLeft: Int
+    init(_ bodies: [String: String], failFirst: Int = 0) {
+        self.bodies = bodies
+        failuresLeft = failFirst
+    }
     func get(_ url: URL) async throws -> Data {
         requested.append(url)
+        if failuresLeft > 0 {
+            failuresLeft -= 1
+            throw URLError(.badServerResponse)
+        }
         guard let body = bodies[url.path()] else { throw URLError(.badServerResponse) }
         return Data(body.utf8)
     }

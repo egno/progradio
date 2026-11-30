@@ -64,6 +64,9 @@ final class RadioPlayer {
     @ObservationIgnored private var detailsInFlight: [Channel: DetailsLookup] = [:]
     /// What the stored details were looked up with, so a late album gets its own lookup.
     @ObservationIgnored private var detailsLookedUp: [Channel: DetailsLookup] = [:]
+    /// Lookups that MusicBrainz didn't fully answer, counted so a later poll tries again, but not forever.
+    @ObservationIgnored private var detailsFailures: [Channel: (lookup: DetailsLookup, count: Int)] = [:]
+    private static let maxDetailsFailures = 5
     @ObservationIgnored private let musicBrainz = MusicBrainzLookup()
     private var artworkURLs: [Channel: URL] = [:]
 
@@ -380,7 +383,8 @@ final class RadioPlayer {
         if channel == self.channel { changed() }
     }
 
-    /// One MusicBrainz lookup per track and album; a miss is remembered too, so polling doesn't repeat it.
+    /// One MusicBrainz lookup per track and album; a miss is remembered too, so polling doesn't repeat it,
+    /// but a lookup MusicBrainz was too busy to answer is repeated on later polls.
     /// The album often arrives a poll after the track, and the year can only be found with it, so that
     /// gets a second lookup.
     private func loadDetails(_ channel: Channel) {
@@ -389,17 +393,24 @@ final class RadioPlayer {
         guard detailsLookedUp[channel] != lookup, detailsInFlight[channel] != lookup else { return }
         detailsInFlight[channel] = lookup
         Task {
-            let found = await musicBrainz.details(for: track, album: lookup.album)
+            let found = await musicBrainz.lookup(for: track, album: lookup.album)
             if detailsInFlight[channel] == lookup { detailsInFlight[channel] = nil }
             guard let now = nowPlaying[channel], now.track == track, now.album == lookup.album else { return }
-            var merged = found ?? TrackDetails(track: track)
+            var merged = found?.details ?? TrackDetails(track: track)
             // Keep what an earlier lookup for this track found if this one came back with less.
             if let earlier = details[channel], earlier.track == track {
                 merged.artistMBID = merged.artistMBID ?? earlier.artistMBID
                 merged.year = merged.year ?? earlier.year
                 merged.countryCode = merged.countryCode ?? earlier.countryCode
             }
-            detailsLookedUp[channel] = lookup
+            // MusicBrainz is often too busy to answer: leave the lookup open so the next poll repeats it.
+            let failures = detailsFailures[channel].flatMap { $0.lookup == lookup ? $0.count : nil } ?? 0
+            if found?.complete == false, failures + 1 < Self.maxDetailsFailures {
+                detailsFailures[channel] = (lookup, failures + 1)
+            } else {
+                detailsFailures[channel] = nil
+                detailsLookedUp[channel] = lookup
+            }
             details[channel] = merged
         }
     }
