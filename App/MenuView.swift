@@ -17,9 +17,10 @@ struct MenuView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            NowPlayingCard(player: player, votes: votes) { settingsMenu }
+            NowPlayingCard(player: player) { settingsMenu }
                 // The text column's spacer would otherwise take whatever height the window offers.
                 .fixedSize(horizontal: false, vertical: true)
+            trackRow
             controls
             if let error {
                 Banner(text: error)
@@ -50,7 +51,7 @@ struct MenuView: View {
             // Every channel's track is only fetched while the menu is open.
             while !Task.isCancelled {
                 await player.refreshAll()
-                try? await Task.sleep(for: RadioPlayer.pollInterval)
+                try? await Task.sleep(for: player.nextPollDelay)
             }
         }
     }
@@ -71,6 +72,25 @@ struct MenuView: View {
             RoutePicker(player: player.avPlayer)
                 .frame(width: 22, height: 22)
                 .help("Play on AirPlay speakers")
+        }
+    }
+
+    /// The song's progress with 👍 and 👎 beside it; either may be missing (no length yet, or a station break).
+    @ViewBuilder private var trackRow: some View {
+        let current = player.current
+        let hasProgress = current?.progress(at: .now) != nil
+        let votable = current?.track.map(\.isVotable) ?? false
+        if hasProgress || votable {
+            HStack(spacing: 8) {
+                if let current, hasProgress {
+                    TrackProgress(nowPlaying: current)
+                } else {
+                    Spacer()
+                }
+                if votable, let track = current?.track {
+                    VoteButtons(votes: votes, track: track, channel: player.channel)
+                }
+            }
         }
     }
 
@@ -217,6 +237,37 @@ private struct PlayButton: View {
     }
 }
 
+/// How far into the song the station is, with elapsed and remaining time. A live stream can't seek, so it's
+/// read-only, and the station's clock leads what's heard by the stream's few seconds of buffer.
+private struct TrackProgress: View {
+    let nowPlaying: NowPlaying
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            if let elapsed = nowPlaying.elapsed(at: context.date), let duration = nowPlaying.duration {
+                HStack(spacing: 6) {
+                    Text(Self.format(elapsed))
+                    ProgressView(value: elapsed, total: duration)
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                    Text("−" + Self.format(duration - elapsed))
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Song progress")
+                .accessibilityValue("\(Self.format(elapsed)) of \(Self.format(duration))")
+            }
+        }
+    }
+
+    /// "3:07", or "1:02:15" for the long suites prog radio is fond of.
+    private static func format(_ seconds: TimeInterval) -> String {
+        Duration.seconds(seconds.rounded(.down))
+            .formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+}
+
 /// A full-width strip for problems: a failed stream or vote, or blocked notifications.
 private struct Banner: View {
     let text: String
@@ -327,7 +378,6 @@ private struct SectionToggle: View {
 
 private struct NowPlayingCard<Accessory: View>: View {
     let player: RadioPlayer
-    let votes: SongVotes
     @ViewBuilder let accessory: () -> Accessory
 
     private static var artworkSize: CGFloat { 96 }
@@ -353,12 +403,6 @@ private struct NowPlayingCard<Accessory: View>: View {
                     Text("Loading…").foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                if let track = player.current?.track, track.isVotable {
-                    HStack {
-                        Spacer()
-                        VoteButtons(votes: votes, track: track, channel: player.channel)
-                    }
-                }
             }
             .frame(minHeight: Self.artworkSize, alignment: .top)
             .textSelection(.enabled)

@@ -39,6 +39,8 @@ final class SystemNowPlaying {
             self?.player.step(-1)
             return .success
         }
+        // The song's progress is shown, but a live stream can't seek.
+        center.changePlaybackPositionCommand.isEnabled = false
     }
 
     private func update() {
@@ -53,10 +55,18 @@ final class SystemNowPlaying {
             MPMediaItemPropertyTitle: track?.title ?? player.channel.name,
             MPMediaItemPropertyArtist: track?.artist ?? "Prog Radio",
             MPMediaItemPropertyAlbumTitle: "Prog Radio · \(player.channel.name)",
-            MPNowPlayingInfoPropertyIsLiveStream: true,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyPlaybackRate: player.state == .playing ? 1.0 : 0.0,
         ]
+        // With the song's start and length known, Control Center shows how far in it is (and keeps the bar moving
+        // itself from the playback rate); without them it's just a live stream.
+        if let current = player.current, let elapsed = current.elapsed(at: .now), let duration = current.duration {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+            info[MPNowPlayingInfoPropertyIsLiveStream] = false
+        } else {
+            info[MPNowPlayingInfoPropertyIsLiveStream] = true
+        }
         if let image = player.currentArtwork {
             info[MPMediaItemPropertyArtwork] = Self.artwork(image)
         }

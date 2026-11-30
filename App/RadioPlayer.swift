@@ -82,6 +82,9 @@ final class RadioPlayer {
 
     /// Polling the station while playing; the other channels are refreshed only while the menu is open.
     static let pollInterval: Duration = .seconds(20)
+    /// The wait before polling the current channel again.
+    var nextPollDelay: Duration { NowPlaying.pollDelay(for: current, interval: Self.pollInterval, now: .now) }
+
     /// Give up on a stream that has been buffering this long and reconnect.
     static let stallTimeout: Duration = .seconds(20)
 
@@ -339,7 +342,7 @@ final class RadioPlayer {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refresh(self.channel)
-                try? await Task.sleep(for: Self.pollInterval)
+                try? await Task.sleep(for: self.nextPollDelay)
             }
         }
     }
@@ -347,16 +350,20 @@ final class RadioPlayer {
     func refresh(_ channel: Channel) async {
         do {
             var info = try await service.nowPlaying(channel)
-            // The album comes from a second request that can fail or lag; don't forget one we already have.
-            if info.album == nil, let known = nowPlaying[channel], known.track == info.track { info.album = known.album }
-            let trackChanged = nowPlaying[channel]?.track != info.track
+            // The album and length come from a second request that can fail or lag; don't forget ones we already have.
+            if let known = nowPlaying[channel], known.track == info.track {
+                if info.album == nil { info.album = known.album }
+                if info.duration == nil { info.duration = known.duration }
+            }
+            let previous = nowPlaying[channel]
+            let trackChanged = previous?.track != info.track
+            // The length can arrive a poll after the track; Control Center's progress needs to hear about it.
+            let timingChanged = previous?.startedAt != info.startedAt || previous?.duration != info.duration
             nowPlaying[channel] = info
             if info.artworkURL != artworkURLs[channel] { await loadArtwork(channel, url: info.artworkURL) }
             if channel == self.channel { loadDetails(channel) }
-            if trackChanged {
-                if channel == self.channel { changed() }
-                WidgetCenter.shared.reloadAllTimelines()
-            }
+            if channel == self.channel, trackChanged || timingChanged { changed() }
+            if trackChanged { WidgetCenter.shared.reloadAllTimelines() }
             noteHeard(info.track, on: channel)
         } catch {
             log.error("now playing \(channel.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")

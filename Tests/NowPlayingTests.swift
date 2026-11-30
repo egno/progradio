@@ -56,6 +56,46 @@ final class NowPlayingTests: XCTestCase {
                                                 track: Track(artist: "A", title: "B")))
     }
 
+    func testDecodesDurationForTheSameTrack() throws {
+        let json = #"{"data":{"title":"Yes - Close to the Edge","track_playout_duration":1100000,"track_duration":1127000}}"#
+        let track = Track(artist: "Yes", title: "Close to the Edge")
+        XCTAssertEqual(try NowPlaying.decodeDuration(Data(json.utf8), track: track), 1100)
+        XCTAssertNil(try NowPlaying.decodeDuration(Data(json.utf8), track: Track(artist: "Yes", title: "Roundabout")))
+        XCTAssertEqual(try NowPlaying.decodeDuration(Data(#"{"data":{"title":"A - B","track_duration":90000}}"#.utf8),
+                                                    track: Track(artist: "A", title: "B")), 90)
+        XCTAssertNil(try NowPlaying.decodeDuration(Data(#"{"data":{"title":"A - B","track_duration":0}}"#.utf8),
+                                                  track: Track(artist: "A", title: "B")))
+    }
+
+    func testProgressIsClampedToTheTrack() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var info = NowPlaying(channel: .crimsonHall, isOnline: true, track: Track(artist: "A", title: "B"),
+                              startedAt: start, artworkURL: nil, history: [])
+        XCTAssertNil(info.progress(at: start), "no length, no progress")
+        info.duration = 200
+        XCTAssertEqual(info.progress(at: start.addingTimeInterval(50)), 0.25)
+        XCTAssertEqual(info.progress(at: start.addingTimeInterval(-5)), 0, "clocks can disagree a little")
+        XCTAssertEqual(info.progress(at: start.addingTimeInterval(500)), 1, "the next track is a poll away")
+    }
+
+    func testPollsRightAfterTheTrackEnds() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let interval = Duration.seconds(20)
+        func delay(_ info: NowPlaying?, at offset: TimeInterval) -> Duration {
+            NowPlaying.pollDelay(for: info, interval: interval, now: start.addingTimeInterval(offset))
+        }
+        var info = NowPlaying(channel: .crimsonHall, isOnline: true, track: Track(artist: "A", title: "B"),
+                              startedAt: start, artworkURL: nil, history: [])
+        XCTAssertEqual(delay(nil, at: 0), interval)
+        XCTAssertEqual(delay(info, at: 0), interval, "no length, usual interval")
+        info.duration = 300
+        XCTAssertEqual(delay(info, at: 0), interval, "far from the end")
+        XCTAssertEqual(delay(info, at: 290), .seconds(13), "end plus grace")
+        XCTAssertEqual(delay(info, at: 299), .seconds(5), "never quicker than this")
+        XCTAssertEqual(delay(info, at: 310), .seconds(5), "status still stale")
+        XCTAssertEqual(delay(info, at: 400), interval, "gives up on a length that was wrong")
+    }
+
     func testAppLinkRoundTrips() {
         let links: [AppLink] = [.play(.dragonsTower), .toggle(.crimsonHall), .toggle(nil), .stop, .open]
         for link in links { XCTAssertEqual(AppLink(url: link.url), link) }
